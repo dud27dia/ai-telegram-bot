@@ -1,0 +1,270 @@
+const userHistories = {}; 
+const userQuizzes = {};   
+const processedMessages = new Set(); 
+const userStats = {}; 
+
+export default {
+  async fetch(request, env, ctx) {
+    if (request.method !== "POST") return new Response("Бот работает!", { status: 200 });
+
+    try {
+      const update = await request.json();
+
+      if (update.message && update.message.text) {
+        const messageId = update.message.message_id;
+        if (processedMessages.has(messageId)) return new Response("OK");
+        processedMessages.add(messageId);
+        if (processedMessages.size > 100) {
+            const first = processedMessages.values().next().value;
+            processedMessages.delete(first);
+        }
+
+        const chatId = update.message.chat.id;
+        const userText = update.message.text.trim();
+        const userId = update.message.from.id;
+
+        if (!userStats[userId]) userStats[userId] = { correct: 0, total: 0 };
+
+        // --- КОМАНДЫ ---
+        if (userText === "/start") {
+          // Включаем меню команд
+          await setCommands(env.TELEGRAM_TOKEN);
+          
+          await sendMessage(chatId, env.TELEGRAM_TOKEN, 
+            "👋 Привет! Я твой умный ИИ-помощник.\n\n" +
+            "📚 **Объяснялка:** просто напиши тему, и я объясню её просто.\n" +
+            "🧠 **Сложный термин:** напиши `/explain Термин`.\n" +
+            "🃏 **Викторина:** напиши `/cards Тема` (например, `/cards Космос`).\n" +
+            "📊 **Статистика:** напиши `/stats`.\n\n" +
+            "Сброс: /reset."
+          );
+          return new Response("OK");
+        }
+
+        if (userText === "/stats") {
+          const s = userStats[userId];
+          await sendMessage(chatId, env.TELEGRAM_TOKEN, 
+            `📊 **Твоя статистика:**\n\n` +
+            `✅ Правильных ответов: ${s.correct}\n` +
+            `❓ Всего вопросов: ${s.total}\n` +
+            `🎯 Успешность: ${s.total > 0 ? Math.round((s.correct / s.total) * 100) : 0}%`
+          );
+          return new Response("OK");
+        }
+
+        if (userText === "/reset") {
+          userHistories[userId] = [];
+          delete userQuizzes[userId];
+          await sendMessage(chatId, env.TELEGRAM_TOKEN, "🔄 Всё сброшено. Можем начать заново!");
+          return new Response("OK");
+        }
+
+        // --- ГЕНЕРАЦИЯ ВИКТОРИНЫ ---
+        if (userText.startsWith("/cards ")) {
+          const topic = userText.replace("/cards ", "").trim();
+          
+          ctx.waitUntil((async () => {
+            await sendMessage(chatId, env.TELEGRAM_TOKEN, `⏳ Готовлю вопросы по теме "${topic}"...`);
+            
+            const prompt = `Создай 3 вопроса по теме "${topic}". 
+Для каждого вопроса напиши правильный ответ.
+Формат ответа строго такой:
+Вопрос: [текст]
+Ответ: [текст]
+---
+Вопрос: [текст]
+Ответ: [текст]
+---
+Вопрос: [текст]
+Ответ: [текст]
+---`;
+
+            let responseText = await getAIResponse(prompt, env);
+            
+            if (responseText === "ОШИБКА_ИИ") {
+              await sendMessage(chatId, env.TELEGRAM_TOKEN, "⚠️ ИИ перегружен. Попробуй еще раз через 10 секунд.");
+              return;
+            }
+
+            try {
+              // Универсальный парсер
+              const cards = [];
+              const lines = responseText.split('\n');
+              let currentQ = null;
+
+              for (let line of lines) {
+                line = line.trim();
+                if (line.toLowerCase().startsWith('вопрос:')) {
+                  currentQ = line.substring(7).trim();
+                } else if (line.toLowerCase().startsWith('ответ:') && currentQ) {
+                  const currentA = line.substring(6).trim();
+                  if (currentQ && currentA) {
+                    cards.push({ q: currentQ, a: currentA });
+                  }
+                  currentQ = null;
+                }
+              }
+
+              if (cards.length === 0) throw new Error("Не удалось найти карточки");
+              userQuizzes[userId] = { topic: topic, cards: cards.slice(0, 3), currentIndex: 0, score: 0 };
+              
+              const firstQ = cards[0].q;
+              await sendMessage(chatId, env.TELEGRAM_TOKEN, `🃏 Викторина: "${topic}"\n\nВопрос 1 из ${cards.length}:\n❓ ${firstQ}\n\nНапиши свой ответ текстом!`);
+            
+            } catch (e) {
+              console.error("Ошибка викторины:", e);
+              await sendMessage(chatId, env.TELEGRAM_TOKEN, `😔 ИИ не смог создать викторину. Попробуй другую тему или /reset.`);
+            }
+          })());
+
+          return new Response("OK");
+        }
+
+        // --- ПРОВЕРКА ОТВЕТА В ВИКТОРИНЕ ---
+        if (userQuizzes[userId]) {
+          const quiz = userQuizzes[userId];
+          const currentCard = quiz.cards[quiz.currentIndex];
+          
+          ctx.waitUntil((async () => {
+            await sendChatAction(chatId, env.TELEGRAM_TOKEN, "typing");
+
+            const lowerText = userText.toLowerCase();
+            const isDontKnow = ["не знаю", "хз", "не помню", "пас"].some(word => lowerText.includes(word));
+
+            let isCorrect = false;
+
+            if (!isDontKnow) {
+              const checkPrompt = `Вопрос: ${currentCard.q}\nПравильный ответ: ${currentCard.a}\nОтвет пользователя: ${userText}\n\nОтветил ли пользователь правильно по смыслу? Ответь СТРОГО одним словом: "ДА" или "НЕТ".`;
+              const checkResult = await getAIResponse(checkPrompt, env);
+              isCorrect = checkResult.toUpperCase().includes("ДА");
+            }
+
+            let replyText = "";
+            if (isDontKnow) {
+               replyText = `💡 Ничего страшного! Правильный ответ: ${currentCard.a}\n\n`;
+            } else if (isCorrect) {
+               replyText = `✅ Верно! Правильный ответ: ${currentCard.a}\n\n`;
+            } else {
+               replyText = `❌ Неправильно. Правильный ответ: ${currentCard.a}\n\n`;
+            }
+
+            userStats[userId].total++;
+            if (isCorrect) {
+              userStats[userId].correct++;
+              quiz.score++;
+            }
+
+            quiz.currentIndex++;
+
+            if (quiz.currentIndex < quiz.cards.length) {
+              const nextQ = quiz.cards[quiz.currentIndex].q;
+              replyText += `Вопрос ${quiz.currentIndex + 1} из ${quiz.cards.length}:\n❓ ${nextQ}`;
+              await sendMessage(chatId, env.TELEGRAM_TOKEN, replyText);
+            } else {
+              replyText += `🎉 **Викторина завершена!**\nТвой результат: ${quiz.score} из ${quiz.cards.length}.\n\nНапиши /stats для просмотра общей статистики или /cards Тема для новой игры.`;
+              delete userQuizzes[userId];
+              await sendMessage(chatId, env.TELEGRAM_TOKEN, replyText);
+            }
+          })());
+          return new Response("OK");
+        }
+
+        // --- РЕЖИМ ОБЪЯСНЯЛКИ (/explain) ---
+        if (userText.startsWith("/explain ")) {
+          const term = userText.replace("/explain ", "").trim();
+          
+          ctx.waitUntil((async () => {
+            await sendChatAction(chatId, env.TELEGRAM_TOKEN, "typing");
+            const prompt = `Объясни термин "${term}" так, как будто объясняешь 5-летнему ребенку. Используй очень простые слова и примеры.`;
+            const aiAnswer = await getAIResponse(prompt, env);
+            await sendMessage(chatId, env.TELEGRAM_TOKEN, aiAnswer);
+          })());
+          return new Response("OK");
+        }
+
+        // --- РЕЖИМ ОБЪЯСНЯЛКИ (ОБЫЧНЫЙ) ---
+        if (!userHistories[userId]) userHistories[userId] = [];
+
+        ctx.waitUntil((async () => {
+          await sendChatAction(chatId, env.TELEGRAM_TOKEN, "typing");
+          const historyContext = userHistories[userId].map(msg => `${msg.role === 'user' ? 'Пользователь' : 'Ты'}: ${msg.content}`).join("\n");
+          const prompt = `${historyContext}\nПользователь: ${userText}\nТы (объясни простыми словами):`;
+
+          const aiAnswer = await getAIResponse(prompt, env);
+          
+          if (aiAnswer === "ОШИБКА_ИИ") {
+             await sendMessage(chatId, env.TELEGRAM_TOKEN, "😔 ИИ перегружен, попробуй позже.");
+             return;
+          }
+
+          userHistories[userId].push({ role: "user", content: userText });
+          userHistories[userId].push({ role: "model", content: aiAnswer });
+          
+          if (userHistories[userId].length > 6) userHistories[userId] = userHistories[userId].slice(-6);
+          await sendMessage(chatId, env.TELEGRAM_TOKEN, aiAnswer);
+        })());
+      }
+
+      return new Response("OK");
+    } catch (e) {
+      console.error("Ошибка:", e);
+      return new Response("Error", { status: 500 });
+    }
+  }
+};
+
+// Вспомогательные функции
+async function sendMessage(chatId, token, text) {
+  await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, text: text, parse_mode: "Markdown" })
+  });
+}
+
+async function sendChatAction(chatId, token, action) {
+  await fetch(`https://api.telegram.org/bot${token}/sendChatAction`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, action: action })
+  });
+}
+
+async function setCommands(token) {
+  const commands = [
+    { command: "start", description: "Главное меню / Перезапуск" },
+    { command: "cards", description: "Викторина (напиши /cards Тема)" },
+    { command: "explain", description: "Объяснить сложный термин" },
+    { command: "stats", description: "Моя статистика" },
+    { command: "reset", description: "Сбросить текущий диалог" }
+  ];
+
+  await fetch(`https://api.telegram.org/bot${token}/setMyCommands`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ commands: commands })
+  });
+}
+
+async function getAIResponse(prompt, env) {
+  try {
+    const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error("Тайм-аут")), 25000));
+    const aiPromise = env.AI.run('@cf/meta/llama-3.1-8b-instruct-fast', {
+      messages: [
+        { role: 'system', content: 'Ты — полезный ИИ-ассистент. Отвечай на русском языке. Не здоровайся в каждом сообщении, переходи сразу к сути. Строго соблюдай формат, если об этом просят.' },
+        { role: 'user', content: prompt }
+      ]
+    });
+
+    const response = await Promise.race([aiPromise, timeoutPromise]);
+    let text = response.response;
+
+    text = text.replace(/^Привет[^!]*!\s*/i, '');
+    text = text.replace(/^Здравствуйте[^!]*!\s*/i, '');
+    
+    return text.charAt(0).toUpperCase() + text.slice(1);
+  } catch (e) {
+    console.error("Ошибка ИИ:", e);
+    return "ОШИБКА_ИИ";
+  }
+};
